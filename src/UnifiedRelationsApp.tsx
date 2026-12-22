@@ -1,6 +1,8 @@
 // Fully fixed zoom: UI controls excluded, and line positions properly redrawn
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useLayoutEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import RepairPanel, { REPAIR_STYLE, type EdgeStatus } from "./RepairPanel.tsx";
+import { properties, repair, type Pair, type Target } from "./repair.ts";
 
 const MAX_ELEMENTS = 5;
 const EMOJIS = ["🍎", "🐶", "🚗", "🌟", "🎈", "📚", "🍕", "🎵", "⚽", "🧩"];
@@ -61,8 +63,9 @@ const translations = {
 export default function UnifiedRelationsApp() {
   const [leftSet, setLeftSet] = useState(["🍎", "🚗", "📚", "🎵"]);
   const [rightSet, setRightSet] = useState(["🐶", "🌟", "🎈", "🍕", "⚽"]);
-  const [relations, setRelations] = useState([]);
-  const [lang, setLang] = useState("es");
+  const [relations, setRelations] = useState<Pair[]>([]);
+  const [lang, setLang] = useState<"es" | "en">("es");
+  const [target, setTarget] = useState<Target | "">("");
   const [redrawCounter, setRedrawCounter] = useState(0);
   const svgRef = useRef();
   const leftRefs = useRef([]);
@@ -77,6 +80,12 @@ export default function UnifiedRelationsApp() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Line ends are read from the DOM during render, so draw again once the
+  // new layout is in place (new elements, moved columns).
+  useLayoutEffect(() => {
+    setRedrawCounter((c) => c + 1);
+  }, [leftSet, rightSet, relations, target, lang]);
+
   const toggleRelation = (i, j) => {
     const key = `${i},${j}`;
     setRelations((prev) => {
@@ -85,35 +94,30 @@ export default function UnifiedRelationsApp() {
     });
   };
 
+  const props = properties(leftSet.length, rightSet.length, relations);
+
+  // The heading names one category; the panel below lists every property.
   const classifyRelation = () => {
-    if (relations.length === 0) return "relation";
-    const leftMap = new Map();
-    const rightCount = new Map();
-    for (const [i, j] of relations) {
-      if (!leftMap.has(i)) leftMap.set(i, []);
-      leftMap.get(i).push(j);
-      rightCount.set(j, (rightCount.get(j) || 0) + 1);
-    }
-    const isFunction = Array.from(leftMap.values()).every(
-      (arr) => arr.length <= 1
-    );
-    const total = leftMap.size === leftSet.length;
-    const surj = rightCount.size === rightSet.length;
-    const injective =
-      new Set(relations.map(([i, j]) => j)).size === relations.length;
-    if (!isFunction) return "relation";
-    if (surj && total && injective) return "bijective";
-    if (surj) return "surjective";
-    if (injective) return "injective";
-    if (total) return "totalFunction";
+    if (relations.length === 0 || !props.singleValued) return "relation";
+    if (props.surjective && props.total && props.injective) return "bijective";
+    if (props.surjective) return "surjective";
+    if (props.injective) return "injective";
+    if (props.total) return "totalFunction";
     return "function";
   };
 
   const relationType = classifyRelation();
-  const isFunction =
-    Array.from(new Map(relations.map(([i, j]) => [i, j])).values()).length ===
-    leftSet.length;
-  const total = new Set(relations.map(([i]) => i)).size === leftSet.length;
+
+  const result = target
+    ? repair(leftSet.length, rightSet.length, relations, target)
+    : null;
+  const statusOf = (i: number, j: number): EdgeStatus | undefined =>
+    result?.possible
+      ? (["retained", "deleted", "added"] as const).find((s) =>
+          result[s].some(([a, b]) => a === i && b === j)
+        )
+      : undefined;
+  const added: Pair[] = result?.possible ? result.added : [];
 
   const getLineCoords = (i, j) => {
     const leftEl = leftRefs.current[i];
@@ -298,18 +302,21 @@ export default function UnifiedRelationsApp() {
                 className="absolute w-full h-full z-0 pointer-events-none"
               >
                 {redrawCounter > -1 &&
-                  relations.map(([i, j], idx) => {
+                  [...relations, ...added].map(([i, j]) => {
                     const { x1, y1, x2, y2 } = getLineCoords(i, j);
+                    const status = statusOf(i, j);
                     return (
                       <line
-                        key={idx}
+                        key={`${i},${j}`}
                         x1={x1}
                         y1={y1}
                         x2={x2}
                         y2={y2}
-                        stroke="black"
+                        stroke={status ? REPAIR_STYLE[status].stroke : "black"}
+                        strokeDasharray={status && REPAIR_STYLE[status].dash}
                         strokeWidth="2"
-                        className="pointer-events-auto"
+                        // Proposed pairs are not part of R: they cannot be clicked.
+                        className={status === "added" ? "" : "pointer-events-auto"}
                         onClick={() => toggleRelation(i, j)}
                       />
                     );
@@ -340,12 +347,16 @@ export default function UnifiedRelationsApp() {
                     {rightSet.map((re, j) => (
                       <td
                         key={j}
-                        className="w-8 h-8 text-center border cursor-pointer"
+                        className={`w-8 h-8 text-center border cursor-pointer ${
+                          statusOf(i, j) ? REPAIR_STYLE[statusOf(i, j)!].cell : ""
+                        }`}
                         onClick={() => toggleRelation(i, j)}
                       >
                         {relations.some(([x, y]) => x === i && y === j)
                           ? "✔️"
                           : ""}
+                        {statusOf(i, j) === "deleted" && "−"}
+                        {statusOf(i, j) === "added" && "+"}
                       </td>
                     ))}
                   </tr>
@@ -369,6 +380,16 @@ export default function UnifiedRelationsApp() {
           </div>
         </div>
 
+        <RepairPanel
+          lang={lang}
+          leftSet={leftSet}
+          rightSet={rightSet}
+          properties={props}
+          target={target}
+          onTarget={setTarget}
+          result={result}
+        />
+
         <div className="mt-8 border border-gray-300 shadow-sm rounded-lg">
           <div className="p-4">
             <div className="text-base whitespace-pre-wrap space-y-2">
@@ -377,7 +398,7 @@ export default function UnifiedRelationsApp() {
               ) : (
                 <>
                   <p>{t.explanation.function}</p>
-                  {total && isFunction && <p>{t.explanation.totalFunction}</p>}
+                  {props.total && <p>{t.explanation.totalFunction}</p>}
                   {(relationType === "surjective" ||
                     relationType === "bijective") && (
                     <p>{t.explanation.surjective}</p>
